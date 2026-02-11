@@ -1,0 +1,427 @@
+name: Reusable Android CI/CD Workflow
+
+on:
+  workflow_call:
+    inputs:
+      java-version:
+        description: 'Java version to use'
+        required: false
+        type: string
+        default: '17'
+      java-distribution:
+        description: 'Java distribution'
+        required: false
+        type: string
+        default: 'corretto'
+      gradle-tasks:
+        description: 'Gradle tasks to execute'
+        required: false
+        type: string
+        default: 'assembleD7Debug testD7DebugUnitTest'
+      jacoco-variant:
+        description: 'Jacoco variant for coverage'
+        required: false
+        type: string
+        default: 'D7Debug'
+      timeout-minutes:
+        description: 'Job timeout in minutes'
+        required: false
+        type: number
+        default: 40
+      android-sdk-platform:
+        description: 'Android SDK platform version'
+        required: false
+        type: string
+        default: 'platforms;android-33'
+      android-build-tools:
+        description: 'Android build tools version'
+        required: false
+        type: string
+        default: 'build-tools;33.0.2'
+      calling-workflow-name:
+        description: 'Name of the calling workflow file'
+        required: false
+        type: string
+        default: 'android.yml'
+    secrets:
+      GRADLE_CACHE_KEY:
+        description: 'Gradle cache encryption key'
+        required: false
+      PIPELINE_ACCESS_TOKEN:
+        description: 'Token to access Android Apps Ci/CD Pipeline repository'
+        required: false
+
+jobs:
+  android-ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: write
+
+    env:
+      CI: true
+
+    steps:
+      - name: Checkout calling repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout CI scripts from Android Apps Ci/CD Pipeline
+        uses: actions/checkout@v4
+        with:
+          repository: https://github.com/fcascan/Android-Apps-CI-CD-Pipeline
+          token: ${{ secrets.PIPELINE_ACCESS_TOKEN || secrets.GITHUB_TOKEN }}
+          path: .ci-scripts
+          sparse-checkout: |
+            .github/scripts
+
+      - name: Set up JDK ${{ inputs.java-version }} (${{ inputs.java-distribution }})
+        uses: actions/setup-java@v4
+        with:
+          distribution: ${{ inputs.java-distribution }}
+          java-version: ${{ inputs.java-version }}
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v5
+        with:
+          cache-read-only: false
+          cache-encryption-key: ${{ secrets.GRADLE_CACHE_KEY || 'default-key' }}
+
+      - name: Setup Android SDK
+        run: |
+          yes | sdkmanager --licenses || true
+          sdkmanager --install "${{ inputs.android-sdk-platform }}" "${{ inputs.android-build-tools }}" || true
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x gradlew
+
+      - name: Configure Gradle for CI
+        run: |
+          mkdir -p ~/.gradle
+          echo "org.gradle.daemon=false" >> ~/.gradle/gradle.properties
+          echo "org.gradle.parallel=true" >> ~/.gradle/gradle.properties
+          echo "org.gradle.caching=true" >> ~/.gradle/gradle.properties
+          echo "org.gradle.configureondemand=true" >> ~/.gradle/gradle.properties
+          echo "org.gradle.jvmargs=-Xmx6g -XX:MaxMetaspaceSize=1g -XX:+HeapDumpOnOutOfMemoryError -XX:+UseParallelGC" >> ~/.gradle/gradle.properties
+          echo "android.nonTransitiveRClass=true" >> ~/.gradle/gradle.properties
+          echo "android.enableR8.fullMode=false" >> ~/.gradle/gradle.properties
+          echo "kotlin.incremental=true" >> ~/.gradle/gradle.properties
+          echo "kotlin.compiler.execution.strategy=in-process" >> ~/.gradle/gradle.properties
+
+      - name: Build, Lint, and Test
+        id: build_test
+        continue-on-error: true
+        run: |
+          ./gradlew ${{ inputs.gradle-tasks }} \
+            --no-daemon \
+            --stacktrace \
+            --parallel \
+            --build-cache \
+            --configuration-cache \
+            -x lint${{ inputs.jacoco-variant }} \
+            -x lintAnalyze${{ inputs.jacoco-variant }} \
+            -x lintReport${{ inputs.jacoco-variant }}
+
+      - name: Report test failures
+        if: always() && steps.build_test.outcome != 'success'
+        run: |
+          chmod +x .ci-scripts/.github/scripts/report-test-failures.sh
+          .ci-scripts/.github/scripts/report-test-failures.sh
+
+      - name: Fail workflow if tests failed
+        if: steps.build_test.outcome == 'failure'
+        run: |
+          echo "================================================================================"
+          echo "[WORKFLOW] Tests failed - failing the workflow"
+          echo "================================================================================"
+          exit 1
+
+      - name: Generate Jacoco coverage reports
+        if: steps.build_test.outcome == 'success'
+        id: coverage
+        run: |
+          ./gradlew jacocoTestReport${{ inputs.jacoco-variant }} --continue --no-daemon --build-cache
+          ./gradlew jacocoAggregatedReport${{ inputs.jacoco-variant }} --no-daemon --build-cache
+
+      - name: Fetch base branch coverage for comparison
+        if: github.event_name == 'pull_request' && steps.coverage.outcome == 'success'
+        continue-on-error: true
+        run: |
+          BASE_BRANCH="${{ github.base_ref }}"
+          echo "================================================================================"
+          echo "[FETCH-BASELINE] Fetching coverage baseline from base branch: $BASE_BRANCH"
+          echo "================================================================================"
+          
+          # Fetch the aggregated baseline file from the base branch
+          BASELINE_FILE=".coverage-baselines/${BASE_BRANCH}-baseline.csv"
+          MODULE_BASELINE_FILE=".coverage-baselines/${BASE_BRANCH}-modules.json"
+          
+          echo "[FETCH-BASELINE] Looking for baselines:"
+          echo "[FETCH-BASELINE]   Aggregated: $BASELINE_FILE"
+          echo "[FETCH-BASELINE]   Per-Module: $MODULE_BASELINE_FILE"
+          
+          # Try to fetch the aggregated baseline
+          if git show "origin/${BASE_BRANCH}:${BASELINE_FILE}" > base-coverage.csv 2>/dev/null; then
+            echo "[FETCH-BASELINE] ✓ Aggregated baseline found and fetched"
+            echo "[FETCH-BASELINE]   File size: $(wc -c < base-coverage.csv) bytes"
+            echo "[FETCH-BASELINE]   Line count: $(wc -l < base-coverage.csv) lines"
+          else
+            echo "[FETCH-BASELINE] ⚠️ No aggregated baseline found in base branch"
+            echo "[FETCH-BASELINE] This is expected for:"
+            echo "[FETCH-BASELINE]   - First PR to this branch"
+            echo "[FETCH-BASELINE]   - Base branch hasn't run CI yet"
+            echo "[FETCH-BASELINE] Comparison will be skipped"
+            rm -f base-coverage.csv
+          fi
+          
+          # Try to fetch the per-module baseline
+          if git show "origin/${BASE_BRANCH}:${MODULE_BASELINE_FILE}" > base-modules-coverage.json 2>/dev/null; then
+            echo "[FETCH-BASELINE] ✓ Per-module baseline found and fetched"
+            echo "[FETCH-BASELINE]   File size: $(wc -c < base-modules-coverage.json) bytes"
+            MODULE_COUNT=$(grep -c '"inst"' base-modules-coverage.json || echo "0")
+            echo "[FETCH-BASELINE]   Modules: $MODULE_COUNT"
+          else
+            echo "[FETCH-BASELINE] ⚠️ No per-module baseline found"
+            echo "[FETCH-BASELINE] Per-module comparison will not be available"
+            echo "{}" > base-modules-coverage.json
+          fi
+
+      - name: Commit coverage baseline to repository
+        if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop') && steps.coverage.outcome == 'success'
+        run: |
+          echo "================================================================================"
+          echo "[COMMIT-BASELINE] Committing coverage baseline to repository"
+          echo "================================================================================"
+          
+          BRANCH_NAME="${{ github.ref_name }}"
+          BASELINE_DIR=".coverage-baselines"
+          BASELINE_FILE="${BASELINE_DIR}/${BRANCH_NAME}-baseline.csv"
+          MODULE_BASELINE_FILE="${BASELINE_DIR}/${BRANCH_NAME}-modules.json"
+          
+          echo "[COMMIT-BASELINE] Branch: $BRANCH_NAME"
+          echo "[COMMIT-BASELINE] Baseline CSV file: $BASELINE_FILE"
+          echo "[COMMIT-BASELINE] Module baseline JSON file: $MODULE_BASELINE_FILE"
+          
+          # Create baseline directory if it doesn't exist
+          mkdir -p "$BASELINE_DIR"
+          
+          # Copy the aggregated report to the baseline location
+          cp build/reports/jacoco/aggregated/jacocoAggregatedReport.csv "$BASELINE_FILE"
+          
+          echo "[COMMIT-BASELINE] Baseline CSV file created:"
+          echo "[COMMIT-BASELINE]   Size: $(wc -c < "$BASELINE_FILE") bytes"
+          echo "[COMMIT-BASELINE]   Lines: $(wc -l < "$BASELINE_FILE") lines"
+          
+          # Generate per-module baseline JSON
+          echo "[COMMIT-BASELINE] Generating per-module baseline..."
+          echo "{" > "$MODULE_BASELINE_FILE"
+          
+          FIRST_MODULE=true
+          MODULE_COUNT=0
+          
+          # Find all module CSV files
+          find . -type f -name "jacoco*.csv" -path "*/build/reports/jacoco/*" ! -path "*/aggregated/*" ! -path "*/.ci-scripts/*" 2>/dev/null | sort | while IFS= read -r csv_file; do
+            # Skip empty lines
+            [ -z "$csv_file" ] && continue
+            
+            # Extract module name
+            MODULE_NAME=$(echo "$csv_file" | sed -E 's|^\./([^/]+)/build/.*|\1|' | sed 's|^\.||')
+            
+            # Skip if invalid
+            if [ -z "$MODULE_NAME" ] || [ "$MODULE_NAME" = "build" ] || [ "$MODULE_NAME" = "." ]; then
+              continue
+            fi
+            
+            echo "[COMMIT-BASELINE]   Processing module: $MODULE_NAME"
+            
+            # Calculate coverage
+            COVERAGE=$(tail -n +2 "$csv_file" | awk -F',' '
+            {
+              im+=$4; ic+=$5; bm+=$6; bc+=$7; lm+=$8; lc+=$9; mm+=$12; mc+=$13
+              clm+=$14; clc+=$15
+            }
+            END {
+              inst_total = im + ic
+              branch_total = bm + bc
+              line_total = lm + lc
+              method_total = mm + mc
+              class_total = clm + clc
+              
+              inst_pct = inst_total > 0 ? (ic / inst_total * 100) : 0
+              branch_pct = branch_total > 0 ? (bc / branch_total * 100) : 0
+              line_pct = line_total > 0 ? (lc / line_total * 100) : 0
+              method_pct = method_total > 0 ? (mc / method_total * 100) : 0
+              class_pct = class_total > 0 ? (clc / class_total * 100) : 0
+              
+              printf "%.2f|%.2f|%.2f|%.2f|%.2f", inst_pct, branch_pct, line_pct, method_pct, class_pct
+            }
+            ')
+            
+            IFS='|' read -r INST_PCT BRANCH_PCT LINE_PCT METHOD_PCT CLASS_PCT <<< "$COVERAGE"
+            
+            echo "[COMMIT-BASELINE]     Coverage: inst=${INST_PCT}%, branch=${BRANCH_PCT}%, line=${LINE_PCT}%"
+            
+            # Add to JSON (add comma if not first)
+            if [ "$FIRST_MODULE" = false ]; then
+              echo "," >> "$MODULE_BASELINE_FILE"
+            fi
+            FIRST_MODULE=false
+            
+            echo -n "  \"$MODULE_NAME\": {\"inst\": $INST_PCT, \"branch\": $BRANCH_PCT, \"line\": $LINE_PCT, \"method\": $METHOD_PCT, \"class\": $CLASS_PCT}" >> "$MODULE_BASELINE_FILE"
+            MODULE_COUNT=$((MODULE_COUNT + 1))
+          done
+          
+          # Close JSON
+          echo "" >> "$MODULE_BASELINE_FILE"
+          echo "}" >> "$MODULE_BASELINE_FILE"
+          
+          echo "[COMMIT-BASELINE] ✓ Per-module baseline created with $MODULE_COUNT module(s)"
+          
+          # Configure git
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          
+          # Add and commit the baselines
+          git add "$BASELINE_FILE" "$MODULE_BASELINE_FILE"
+          
+          if git diff --cached --quiet; then
+            echo "[COMMIT-BASELINE] ℹ️ No changes to baseline (coverage unchanged)"
+          else
+            git commit -m "chore: update coverage baseline for $BRANCH_NAME [skip ci]"
+            git push origin HEAD:$BRANCH_NAME
+            echo "[COMMIT-BASELINE] ✓ Baselines committed and pushed successfully"
+          fi
+          
+          # Generate summary
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "---" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "## 📦 Coverage Baseline Updated" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "✅ This coverage report has been saved as the **baseline** for future PR comparisons." >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📋 Baseline Information" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "- **Branch:** \`$BRANCH_NAME\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Commit:** \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
+          echo "- **Baseline Files:**" >> $GITHUB_STEP_SUMMARY
+          echo "  - Aggregated: \`$BASELINE_FILE\`" >> $GITHUB_STEP_SUMMARY
+          echo "  - Per-Module: \`$MODULE_BASELINE_FILE\` ($MODULE_COUNT modules)" >> $GITHUB_STEP_SUMMARY
+          echo "- **Storage:** Committed to repository" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "### 📥 How to Access the Baseline" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "The baselines are stored in your repository at:" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "$BASELINE_FILE" >> $GITHUB_STEP_SUMMARY
+          echo "$MODULE_BASELINE_FILE" >> $GITHUB_STEP_SUMMARY
+          echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "You can view them directly in the repository:" >> $GITHUB_STEP_SUMMARY
+          echo "- [View aggregated baseline](${{ github.server_url }}/${{ github.repository }}/blob/$BRANCH_NAME/$BASELINE_FILE)" >> $GITHUB_STEP_SUMMARY
+          echo "- [View per-module baseline](${{ github.server_url }}/${{ github.repository }}/blob/$BRANCH_NAME/$MODULE_BASELINE_FILE)" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "All PRs targeting \`$BRANCH_NAME\` will automatically compare against these baselines." >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+
+
+      - name: Compare coverage with base branch
+        if: steps.coverage.outcome == 'success'
+        run: |
+          chmod +x .ci-scripts/.github/scripts/compare-coverage.sh
+          .ci-scripts/.github/scripts/compare-coverage.sh
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results-${{ github.sha }}
+          path: |
+            **/build/test-results/**/*.xml
+            **/build/reports/tests/**
+          retention-days: 1
+
+      - name: Upload coverage reports
+        if: steps.coverage.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-${{ github.sha }}
+          path: |
+            **/build/reports/jacoco/**/*.xml
+            **/build/reports/jacoco/**/*.html
+            **/build/reports/jacoco/**/*.csv
+            **/build/reports/coverage/**/*.xml
+            build/reports/jacoco/aggregated/**
+          retention-days: 1
+
+      - name: Analyze changed files coverage
+        if: github.event_name == 'pull_request' && steps.coverage.outcome == 'success'
+        continue-on-error: true
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+          GITHUB_HEAD_REF: ${{ github.head_ref }}
+        run: |
+          chmod +x .ci-scripts/.github/scripts/analyze-changed-files-coverage.sh
+          .ci-scripts/.github/scripts/analyze-changed-files-coverage.sh
+
+      - name: Generate Coverage Summary
+        if: steps.coverage.outcome == 'success'
+        run: |
+          chmod +x .ci-scripts/.github/scripts/generate-coverage-summary.sh
+          .ci-scripts/.github/scripts/generate-coverage-summary.sh
+
+      - name: Post detailed coverage comment to PR
+        if: github.event_name == 'pull_request' && steps.coverage.outcome == 'success'
+        uses: actions/github-script@v7
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          script: |
+            const { postCoverageComment } = require('./.ci-scripts/.github/scripts/post-coverage-comment.js');
+            await postCoverageComment(github, context);
+
+      - name: Check coverage decrease
+        if: github.event_name == 'pull_request' && steps.coverage.outcome == 'success'
+        run: |
+          echo "================================================================================"
+          echo "[COVERAGE-CHECK] Checking for coverage decrease"
+          echo "================================================================================"
+          
+          COVERAGE_DECREASED="${{ env.COVERAGE_DECREASED }}"
+          echo "[COVERAGE-CHECK] Coverage decreased flag: $COVERAGE_DECREASED"
+          
+          if [ "$COVERAGE_DECREASED" = "true" ]; then
+            echo "[COVERAGE-CHECK] ❌ COVERAGE DECREASE DETECTED"
+            echo "[COVERAGE-CHECK] This PR cannot be merged until coverage is maintained or improved."
+            echo "[COVERAGE-CHECK] Please add tests to ensure coverage does not decrease."
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "---" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "## ❌ Coverage Decreased - PR Blocked" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "This PR has **decreased code coverage** compared to the base branch." >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### ⚠️ Action Required" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "Please add or improve tests to ensure coverage does not decrease." >> $GITHUB_STEP_SUMMARY
+            echo "The PR will be blocked until coverage is at least maintained (0% change) or improved." >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "### 📊 What to do" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "1. Review the coverage report in the PR comment" >> $GITHUB_STEP_SUMMARY
+            echo "2. Identify which metrics decreased (Instructions, Branches, Lines, or Methods)" >> $GITHUB_STEP_SUMMARY
+            echo "3. Add tests for the new or modified code" >> $GITHUB_STEP_SUMMARY
+            echo "4. Push your changes and wait for the coverage check to pass" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            exit 1
+          else
+            echo "[COVERAGE-CHECK] ✓ Coverage maintained or improved"
+            echo "[COVERAGE-CHECK] PR is allowed to be merged"
+          fi
+          
+          echo "================================================================================"
+
